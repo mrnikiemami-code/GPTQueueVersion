@@ -479,6 +479,14 @@ def init_queue_db():
             """
         )
 
+        # Existing queues are migrated in place. The original chat/user IDs
+        # remain immutable; this column is only the notification destination.
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(queue_jobs)")}
+        if "notification_chat_id" not in columns:
+            db.execute("ALTER TABLE queue_jobs ADD COLUMN notification_chat_id INTEGER")
+        db.execute("COMMIT")
+
         db.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_queue_jobs_status_created
@@ -641,7 +649,7 @@ def _db_update_queue_job(job_id, **changes):
         )
 
 
-def _db_requeue_failed_vision_job(job_id):
+def _db_requeue_failed_vision_job(job_id, notification_chat_id):
     """
     Requeue one failed Vision job in the authoritative SQLite queue.
 
@@ -657,7 +665,7 @@ def _db_requeue_failed_vision_job(job_id):
 
         row = db.execute(
             """
-            SELECT job_id, batch_id, status
+            SELECT job_id, batch_id, status, telegram_chat_id, notification_chat_id
             FROM queue_jobs
             WHERE job_id = ?
             """,
@@ -676,11 +684,17 @@ def _db_requeue_failed_vision_job(job_id):
         )
 
         if current_status == "queued":
+            # Do not steal an already queued attempt from another requester.
+            # Legacy queued jobs without a Retry route keep their original chat.
+            existing_chat_id = row["notification_chat_id"]
+            if existing_chat_id is None:
+                existing_chat_id = row["telegram_chat_id"]
             db.execute("COMMIT")
             return {
                 "ok": True,
                 "already_queued": True,
                 "batch_id": row["batch_id"],
+                "notification_chat_id": int(existing_chat_id),
             }
 
         if current_status not in (
@@ -698,11 +712,13 @@ def _db_requeue_failed_vision_job(job_id):
             """
             UPDATE queue_jobs
             SET status = 'queued',
+                notification_chat_id = ?,
                 updated_at = ?
             WHERE job_id = ?
               AND status = ?
             """,
             (
+                notification_chat_id,
                 now,
                 job_id,
                 current_status,
@@ -732,6 +748,7 @@ def _db_requeue_failed_vision_job(job_id):
         "ok": True,
         "batch_id": row["batch_id"],
         "recovered_from": current_status,
+        "notification_chat_id": notification_chat_id,
     }
 
 
@@ -877,7 +894,7 @@ def _db_mark_batch_done_if_complete(batch_id):
 
 async def _safe_bot_send(bot, chat_id, text, reply_markup=None):
     try:
-        await asyncio.wait_for(
+        message = await asyncio.wait_for(
             bot.send_message(
                 chat_id=chat_id,
                 text=text,
@@ -885,6 +902,8 @@ async def _safe_bot_send(bot, chat_id, text, reply_markup=None):
             ),
             timeout=TELEGRAM_STATUS_MESSAGE_TIMEOUT_SECONDS,
         )
+        print("BOT MESSAGE SENT:", "chat_id=", chat_id,
+              "message_id=", message.message_id)
         return True
     except (NetworkError, TimedOut) as ex:
         print("")
@@ -1308,7 +1327,7 @@ def create_persisted_job(update: Update, data, source_image_path):
     return job_path, job
 
 
-def update_persisted_job(job_path, **changes):
+def update_persisted_job(job_path, *, sync_queue=True, **changes):
     with open(job_path, "r", encoding="utf-8") as f:
         job = json.load(f)
 
@@ -1317,7 +1336,7 @@ def update_persisted_job(job_path, **changes):
     _write_json_atomic(job_path, job)
 
     job_id = str(job.get("jobId") or "").strip()
-    if job_id:
+    if job_id and sync_queue:
         db_changes = {}
         if "status" in changes:
             db_changes["status"] = changes["status"]
@@ -2691,11 +2710,20 @@ async def retry_job_by_id(update, job_id, application=None):
 
             return
 
-        # First update the persisted mirror, then move the authoritative
-        # SQLite queue row. If the DB requeue fails, restore the JSON status so
-        # the UI never claims a Retry was queued when the worker cannot see it.
+        # Bind notifications to the chat that requested this Retry, not the
+        # original photo's chat. Never publish a queued SQLite row until its
+        # notification destination has been set in the same transaction.
+        retry_chat = update.effective_chat
+        if retry_chat is None:
+            print("VISION RETRY MISSING CHAT:", job_id)
+            return
+        retry_chat_id = int(retry_chat.id)
+
+        # JSON is a mirror only here. Its usual status sync would expose the
+        # job to the worker before _db_requeue_failed_vision_job sets the route.
         update_persisted_job(
             job_path,
+            sync_queue=False,
             status="queued",
             lastError=None,
         )
@@ -2704,11 +2732,13 @@ async def retry_job_by_id(update, job_id, application=None):
             requeue_result = await asyncio.to_thread(
                 _db_requeue_failed_vision_job,
                 job_id,
+                retry_chat_id,
             )
         except Exception as ex:
             try:
                 update_persisted_job(
                     job_path,
+                    sync_queue=False,
                     status="vision_failed",
                     lastError=(
                         "Manual Retry DB requeue failed: "
@@ -2764,6 +2794,7 @@ async def retry_job_by_id(update, job_id, application=None):
 
             update_persisted_job(
                 job_path,
+                sync_queue=False,
                 status="vision_failed",
                 lastError=rollback_error,
             )
@@ -2795,6 +2826,24 @@ async def retry_job_by_id(update, job_id, application=None):
 
             return
 
+        notification_chat_id = requeue_result["notification_chat_id"]
+        print("VISION RETRY ROUTED:", job_id, "chat_id=", notification_chat_id,
+              "already_queued=", bool(requeue_result.get("already_queued")))
+
+        if notification_chat_id != retry_chat_id:
+            message = (
+                "ℹ️ این عکس قبلاً در صف پردازش قرار گرفته است.\n"
+                "نتیجه در گفت‌وگوی درخواست قبلی اطلاع داده می‌شود.\n\n"
+                f"شماره پیگیری: {job_id}"
+            )
+            if update.callback_query:
+                await _safe_callback_message(update.callback_query, message)
+            else:
+                await safe_reply(update, message)
+            if application is not None:
+                await _ensure_vision_queue_worker(application)
+            return
+
         message = (
             "✅ عکس شما برای پردازش مجدد در صف قرار گرفت.\n"
             "⏳ به محض شروع نوبت عکس، زمان باقی‌مانده نمایش داده می‌شود.\n\n"
@@ -2812,6 +2861,8 @@ async def retry_job_by_id(update, job_id, application=None):
                     update.message.reply_text(message),
                     timeout=TELEGRAM_STATUS_MESSAGE_TIMEOUT_SECONDS,
                 )
+            print("VISION RETRY RECEIPT:", job_id, "chat_id=", receipt.chat_id,
+                  "message_id=", receipt.message_id)
             # Retry uses the same worker progress message as a new photo.
             # The queue receipt is only an acknowledgement, never the timer.
         except Exception as ex:
@@ -4478,6 +4529,8 @@ async def _start_vision_progress(
         )
         return None, None
 
+    print("VISION PROGRESS STARTED:", job_id, "chat_id=", chat_id,
+          "message_id=", message.message_id)
     task = application.create_task(
         _vision_progress_loop(
             application.bot,
@@ -4537,7 +4590,12 @@ async def _process_queued_job(application, queue_job):
     batch_id = queue_job["batch_id"]
     job_path = queue_job["job_json_path"]
     image_path = queue_job["image_path"]
-    chat_id = int(queue_job["telegram_chat_id"])
+    notification_chat_id = queue_job.get("notification_chat_id")
+    chat_id = int(
+        notification_chat_id if notification_chat_id is not None
+        else queue_job["telegram_chat_id"]
+    )
+    print("VISION WORKER NOTIFICATION ROUTE:", job_id, "chat_id=", chat_id)
     destination = queue_job.get("destination") or DESTINATION_COURSE
     attempts = int(queue_job.get("vision_attempts") or 1)
 
@@ -4908,11 +4966,28 @@ async def _process_queued_job(application, queue_job):
             f"توضیحات: {data.get('description') or '-'}"
         )
 
-        await _safe_bot_send(
+        result_notified = await _safe_bot_send(
             application.bot,
             chat_id,
             result_text,
         )
+        # Delivery failures must never trigger another Vision or Sheet POST.
+        # If the progress message exists, try updating it with the final result.
+        if not result_notified and progress_message_id is not None:
+            try:
+                await asyncio.wait_for(
+                    application.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=progress_message_id,
+                        text=result_text,
+                    ),
+                    timeout=TELEGRAM_STATUS_MESSAGE_TIMEOUT_SECONDS,
+                )
+                result_notified = True
+            except Exception as ex:
+                print("VISION RESULT EDIT WARNING:", job_id, repr(ex))
+        print("VISION RESULT NOTIFICATION:", job_id, "chat_id=", chat_id,
+              "acknowledged=", result_notified)
 
     else:
         error_message = (
