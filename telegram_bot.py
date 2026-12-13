@@ -81,11 +81,20 @@ BATCH_COLLECT_SECONDS = 3.0
 
 DESTINATION_COURSE = "negotiation_course"
 DESTINATION_AZAR_EVENT = "azar_event"
+DESTINATION_KASHAN_EVENT = "kashan_event"
 
 DESTINATION_LABELS = {
     DESTINATION_AZAR_EVENT: "همایش آذرماه",
+    DESTINATION_KASHAN_EVENT: "همایش کمپ کاشان",
     DESTINATION_COURSE: "فروش دوره مذاکره",
 }
+
+# Presentation only: hidden destinations remain valid for old jobs, existing
+# callbacks and /sheet configuration. Re-add Azar here to show it again.
+VISIBLE_DESTINATIONS = (
+    (DESTINATION_KASHAN_EVENT, "📅"),
+    (DESTINATION_COURSE, "🎓"),
+)
 
 
 
@@ -376,6 +385,7 @@ def get_google_sheet_config(destination=DESTINATION_COURSE):
     Unified-bot config can additionally use:
         config["googleSheets"]["negotiation_course"]
         config["googleSheets"]["azar_event"]
+        config["googleSheets"]["kashan_event"]
     """
     destination = destination or DESTINATION_COURSE
 
@@ -1064,18 +1074,13 @@ async def _recover_destination_prompts(application):
 
 def _destination_keyboard(batch_id):
     return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    text="📅 همایش آذرماه",
-                    callback_data=f"dest:{DESTINATION_AZAR_EVENT}:{batch_id}",
-                ),
-                InlineKeyboardButton(
-                    text="🎓 فروش دوره مذاکره",
-                    callback_data=f"dest:{DESTINATION_COURSE}:{batch_id}",
-                ),
-            ]
-        ]
+        [[
+            InlineKeyboardButton(
+                text=f"{icon} {DESTINATION_LABELS[destination]}",
+                callback_data=f"dest:{destination}:{batch_id}",
+            )
+            for destination, icon in VISIBLE_DESTINATIONS
+        ]]
     )
 
 
@@ -4082,6 +4087,13 @@ def _sheet_destination_from_token(token):
     ):
         return DESTINATION_AZAR_EVENT
 
+    if value in (
+        "kashan",
+        "kashan_event",
+        "کاشان",
+    ):
+        return DESTINATION_KASHAN_EVENT
+
     return None
 
 
@@ -4112,20 +4124,26 @@ async def sheet_command(
     if not args:
         course_url = get_google_sheet_url(DESTINATION_COURSE)
         azar_url = get_google_sheet_url(DESTINATION_AZAR_EVENT)
+        kashan_url = get_google_sheet_url(DESTINATION_KASHAN_EVENT)
 
         await update.message.reply_text(
             "📄 تنظیمات Google Sheet:\n\n"
             "🎓 فروش دوره مذاکره:\n"
             f"{course_url or 'NOT CONFIGURED'}\n\n"
-            "📅 همایش آذرماه:\n"
+            "📅 همایش آذرماه (مخفی در انتخاب مقصد):\n"
             f"{azar_url or 'NOT CONFIGURED'}\n\n"
+            "📅 همایش کمپ کاشان:\n"
+            f"{kashan_url or 'NOT CONFIGURED'}\n\n"
             "دستورات:\n"
             "/sheet test course\n"
             "/sheet test azar\n"
+            "/sheet test kashan\n"
             "/sheet set course URL\n"
             "/sheet set azar URL\n"
+            "/sheet set kashan URL\n"
             "/sheet secret course SECRET\n"
-            "/sheet secret azar SECRET\n\n"
+            "/sheet secret azar SECRET\n"
+            "/sheet secret kashan SECRET\n\n"
             "دستورات قدیمی /sheet test و /sheet set URL و "
             "/sheet secret SECRET همچنان برای فروش دوره مذاکره کار می‌کنند."
         )
@@ -4142,7 +4160,7 @@ async def sheet_command(
 
         if not destination:
             await update.message.reply_text(
-                "❌ مقصد نامعتبر است. از course یا azar استفاده کن."
+                "❌ مقصد نامعتبر است. از course، azar یا kashan استفاده کن."
             )
             return
 
@@ -4277,10 +4295,13 @@ async def sheet_command(
         "/sheet\n"
         "/sheet test course\n"
         "/sheet test azar\n"
+        "/sheet test kashan\n"
         "/sheet set course URL\n"
         "/sheet set azar URL\n"
+        "/sheet set kashan URL\n"
         "/sheet secret course SECRET\n"
-        "/sheet secret azar SECRET"
+        "/sheet secret azar SECRET\n"
+        "/sheet secret kashan SECRET"
     )
 
 
@@ -5331,6 +5352,10 @@ def main():
     print(
         "Google Sheet - همایش آذرماه:",
         get_google_sheet_url(DESTINATION_AZAR_EVENT) or "NOT CONFIGURED"
+    )
+    print(
+        "Google Sheet - همایش کمپ کاشان:",
+        get_google_sheet_url(DESTINATION_KASHAN_EVENT) or "NOT CONFIGURED"
     )
 
     print("")
